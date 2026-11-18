@@ -490,7 +490,7 @@ function CollectOrderForm() {
                 <button
                   type="button"
                   className="block bg-indigo-500 px-2 my-2 py-1 text-white w-20% rounded-md ml-auto"              >
-                  <a href={"whatsapp://send?text=Puedes consultar tu factura aquí: https://blackcofeepedidos.onrender.com/factura/" + params.id} data-action="share/whatsapp/share" >Compartir en WhatsApp</a>
+                  <a href={"whatsapp://send?text=Puedes consultar tu factura aquí: https://blackcofee.com/factura/" + params.id} data-action="share/whatsapp/share" >Compartir en WhatsApp</a>
                 </button>
                 <button
                   type="button"
@@ -507,7 +507,7 @@ function CollectOrderForm() {
                   <button
                     type="button"
                     className="block bg-indigo-500 px-2 my-2 py-1 text-white w-20% rounded-md ml-auto"              >
-                    <a href={"whatsapp://send?text=Puedes consultar tu factura aquí: https://blackcofeepedidos.onrender.com/factura/" + params.id} data-action="share/whatsapp/share" >Compartir en WhatsApp</a>
+                    <a href={"whatsapp://send?text=Puedes consultar tu factura aquí: https://blackcofee.com/factura/" + params.id} data-action="share/whatsapp/share" >Compartir en WhatsApp</a>
                   </button><input
                     type="number"
                     name="deposit"
