@@ -73,7 +73,7 @@ export async function activateDueStages() {
 
     for (const stage of due) {
       await conn.query(
-        "UPDATE ticket_stages SET status = 'closed' WHERE eventId = ? AND status = 'active'",
+        "UPDATE ticket_stages SET status = 'closed' WHERE eventId = ? AND status = 'active' AND kind = 'stage'",
         [stage.eventId],
       );
       await conn.query(
@@ -139,7 +139,7 @@ export async function sweepExpiredHolds() {
       // makes this likelier than in the single-event world that motivated
       // migration 007's uqOneActiveStagePerEvent).
       const [[{ activeCount }]] = await conn.query(
-        "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active'",
+        "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active' AND kind = 'stage'",
         [stageEvents[stageId]],
       );
       if (Number(activeCount) === 0) {

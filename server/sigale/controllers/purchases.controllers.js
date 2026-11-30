@@ -93,6 +93,27 @@ export function resolvePreferredArtist(eventArtists, submitted) {
 }
 
 /**
+ * Per-order seat limit for a locked ticket_stages row. A regular stage takes
+ * 1..MAX_TICKETS_PER_PURCHASE seats; a promo (kind = 'promo', migration 015)
+ * takes whole packs only: a multiple of packSize, 1..maxPacksPerOrder packs.
+ * Returns an error message, or null when `qty` is allowed.
+ */
+export function quantityError(stage, qty) {
+  if (stage.kind === 'promo') {
+    const pack = Number(stage.packSize) || 1;
+    const maxPacks = Number(stage.maxPacksPerOrder) || 1;
+    if (qty % pack !== 0 || qty / pack < 1 || qty / pack > maxPacks) {
+      return `Cantidad inválida: de 1 a ${maxPacks} packs de ${pack} personas`;
+    }
+    return null;
+  }
+  if (qty > MAX_TICKETS_PER_PURCHASE) {
+    return `Cantidad inválida (1–${MAX_TICKETS_PER_PURCHASE})`;
+  }
+  return null;
+}
+
+/**
  * POST /api/purchases  (public)
  * Reserve `quantity` spots on a stage and open a pending_payment purchase.
  * Idempotent on idempotencyKey: a retry with the same key returns the
@@ -108,8 +129,8 @@ export const createPurchase = async (req, res) => {
     return res.status(400).json({ message: 'Faltan campos obligatorios de la compra' });
   }
   const qty = Number(quantity);
-  if (!Number.isInteger(qty) || qty < 1 || qty > MAX_TICKETS_PER_PURCHASE) {
-    return res.status(400).json({ message: `Cantidad inválida (1–${MAX_TICKETS_PER_PURCHASE})` });
+  if (!Number.isInteger(qty) || qty < 1) {
+    return res.status(400).json({ message: 'Cantidad inválida' });
   }
   // Defaults for the deferred fields: method = whatsapp (the dominant flow),
   // contact = empty string (NOT NULL constraint — replaced at submit time).
@@ -133,14 +154,22 @@ export const createPurchase = async (req, res) => {
     }
 
     // 1. Lock the stage row. Other reservations on this stage wait here.
+    //    A promo row (kind = 'promo') is permanently 'active'; its limits are
+    //    enforced here under the same lock. One stageId per order means an
+    //    order can never mix a stage and the promo.
     const [[stage]] = await conn.query(
-      "SELECT id, eventId, price, totalQuantity, soldQuantity, reservedQuantity " +
+      "SELECT id, eventId, price, totalQuantity, soldQuantity, reservedQuantity, kind, packSize, maxPacksPerOrder " +
         "FROM ticket_stages WHERE id = ? AND status = 'active' FOR UPDATE",
       [stageId],
     );
-    if (!stage) {
+    if (!stage || Number(stage.eventId) !== Number(eventId)) {
       await conn.rollback();
       return res.status(409).json({ message: 'La etapa no está disponible' });
+    }
+    const qtyError = quantityError(stage, qty);
+    if (qtyError) {
+      await conn.rollback();
+      return res.status(400).json({ message: qtyError });
     }
 
     // The demo event never sells for real — its wizard simulates the flow
@@ -180,9 +209,10 @@ export const createPurchase = async (req, res) => {
       'UPDATE ticket_stages SET reservedQuantity = reservedQuantity + ? WHERE id = ?',
       [qty, stageId],
     );
-    // Mark sold_out if no spots remain after this reservation.
+    // Mark sold_out if no spots remain after this reservation. Stages only:
+    // the promo stays 'active' and is outside the sold-out cascade.
     const [fillResult] = await conn.query(
-      'UPDATE ticket_stages SET status = ? WHERE id = ? AND status = ? AND soldQuantity + reservedQuantity >= totalQuantity',
+      "UPDATE ticket_stages SET status = ? WHERE id = ? AND status = ? AND kind = 'stage' AND soldQuantity + reservedQuantity >= totalQuantity",
       ['sold_out', stageId, 'active'],
     );
 

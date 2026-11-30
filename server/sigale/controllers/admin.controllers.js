@@ -184,7 +184,7 @@ export const getAdminTickets = async (req, res) => {
               CONVERT_TZ(t.usedAt, '${UTC}', '${BOGOTA}') AS usedAt,
               t.status, t.deliveryMethod, t.deliveryContact, t.preferredArtist, t.unitPrice,
               CONVERT_TZ(t.createdAt, '${UTC}', '${BOGOTA}') AS createdAt,
-              t.stageId, s.name AS stageName
+              t.stageId, s.name AS stageName, s.kind AS stageKind
        FROM tickets t
        JOIN ticket_stages s ON s.id = t.stageId
        ${whereSql}
@@ -429,10 +429,11 @@ export const createWalkInSale = async (req, res) => {
     // Only an `active` stage may be sold from — mirrors the public
     // createPurchase guard. A closed/sold_out/upcoming stage (e.g. a
     // superseded earlier etapa) must never take a walk-in sale, or the door
-    // could keep selling a stage the sale has already moved past.
+    // could keep selling a stage the sale has already moved past. The promo
+    // (kind = 'promo') is online-only: no walk-in sales of it.
     const [[stage]] = await conn.query(
       "SELECT id, eventId, price, totalQuantity, soldQuantity, reservedQuantity " +
-        "FROM ticket_stages WHERE id = ? AND status = 'active' FOR UPDATE",
+        "FROM ticket_stages WHERE id = ? AND status = 'active' AND kind = 'stage' FOR UPDATE",
       [stageId],
     );
     if (!stage) {
@@ -662,7 +663,7 @@ export const deleteAllPurchases = async (req, res) => {
     // LIMIT 1 + ORDER BY it could reopen more than one superseded stage at
     // once. 'closed' stages are never touched — that status is permanent.
     const [[{ activeCount }]] = await conn.query(
-      "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active'",
+      "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active' AND kind = 'stage'",
       [eventId],
     );
     if (Number(activeCount) === 0) {
@@ -814,7 +815,7 @@ export const moveAdminTicketStage = async (req, res) => {
     // Lock both stages in a stable order (by id) so a concurrent sale/rejection
     // touching the same pair can't deadlock against us.
     const [stageRows] = await conn.query(
-      `SELECT id, eventId, name, price, totalQuantity, soldQuantity, reservedQuantity, status
+      `SELECT id, eventId, name, price, totalQuantity, soldQuantity, reservedQuantity, status, kind
          FROM ticket_stages WHERE id IN (?, ?) ORDER BY id FOR UPDATE`,
       [ticket.stageId, targetStageId],
     );
@@ -827,6 +828,12 @@ export const moveAdminTicketStage = async (req, res) => {
     if (Number(target.eventId) !== Number(ticket.eventId)) {
       await conn.rollback();
       return res.status(400).json({ message: 'La etapa destino pertenece a otro evento' });
+    }
+    // Promo seats are sold in packs: moving one seat in or out would split a
+    // pack and misprice it.
+    if (source?.kind === 'promo' || target.kind === 'promo') {
+      await conn.rollback();
+      return res.status(409).json({ message: 'Las boletas de la promo no se pueden mover de etapa' });
     }
     // Room for one more on the target. When the target is full — a finished
     // 'sold_out'/'closed' etapa, or one already at capacity — the organizer is
@@ -889,7 +896,7 @@ export const moveAdminTicketStage = async (req, res) => {
     // we can never collide with uqOneActiveStagePerEvent.
     if (source.status === 'sold_out') {
       const [[{ activeCount }]] = await conn.query(
-        "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active'",
+        "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active' AND kind = 'stage'",
         [ticket.eventId],
       );
       if (activeCount === 0) {

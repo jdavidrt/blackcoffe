@@ -47,15 +47,17 @@ const EVENT_LIST_SELECT = `
 
 const STAGE_SELECT = `
   SELECT id, eventId, name, price, totalQuantity, soldQuantity, reservedQuantity,
-         sortOrder, status,
+         sortOrder, status, kind, packSize, maxPacksPerOrder,
          CONVERT_TZ(activatesAt, '${UTC}', '${BOGOTA}') AS activatesAt
   FROM ticket_stages
   WHERE eventId = ?
   ORDER BY sortOrder ASC`;
 
 /**
- * Shape a full event response: the event, all its stages (each with
- * `cuposRestantes` = total - sold - reserved), and the single active stage.
+ * Shape a full event response: the event, its stages (each with
+ * `cuposRestantes` = total - sold - reserved), the single active stage, and
+ * the promo row (kind = 'promo', migration 015) or null. The promo is kept
+ * out of `stages` so the /edit form never sees or resubmits it.
  */
 async function buildEventPayload(conn, eventRow) {
   const [stages] = await conn.query(STAGE_SELECT, [eventRow.id]);
@@ -78,8 +80,9 @@ async function buildEventPayload(conn, eventRow) {
   return {
     ...eventRow,
     artists,
-    stages: decorated,
-    activeStage: decorated.find((s) => s.status === 'active') || null,
+    stages: decorated.filter((s) => s.kind !== 'promo'),
+    activeStage: decorated.find((s) => s.kind !== 'promo' && s.status === 'active') || null,
+    promo: decorated.find((s) => s.kind === 'promo') || null,
   };
 }
 
@@ -197,7 +200,7 @@ const RESERVED_SLUGS = new Set([
   'admin', 'scan', 'tickets', 'dashboard', 'edit', 'create-event',
   'sell-tickets', 'guest-passes', 'lista-puerta', 'events-admin',
   'organizers', 'api', 'assets', 'sw.js', 'manifest.json', 'robots.txt',
-  'favicon.ico',
+  'favicon.ico', 'eventos',
 ]);
 const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
@@ -239,9 +242,10 @@ function normalizeScanKeyword(raw) {
 
 /**
  * Validate the create/edit payload. Returns an error message string, or null.
- * Enforces the aforo invariant: Σ stage.totalQuantity ≤ venueCapacity.
+ * Enforces the aforo invariant: Σ stage.totalQuantity + extraSeats ≤
+ * venueCapacity, where extraSeats is the event's promo seats (not in the form).
  */
-function validateEventPayload(body) {
+function validateEventPayload(body, extraSeats = 0) {
   for (const f of REQUIRED_EVENT_FIELDS) {
     if (body[f] === undefined || body[f] === null || body[f] === '') {
       return `Falta el campo obligatorio: ${f}`;
@@ -254,7 +258,7 @@ function validateEventPayload(body) {
   if (!Number.isFinite(capacity) || capacity <= 0) {
     return 'venueCapacity debe ser un número positivo';
   }
-  let sum = 0;
+  let sum = extraSeats;
   for (const s of body.stages) {
     if (!s.name || s.price == null || s.totalQuantity == null) {
       return 'Cada etapa requiere name, price y totalQuantity';
@@ -262,7 +266,9 @@ function validateEventPayload(body) {
     sum += Number(s.totalQuantity);
   }
   if (sum > capacity) {
-    return `La suma de cupos de las etapas (${sum}) supera el aforo (${capacity})`;
+    return extraSeats > 0
+      ? `La suma de cupos de las etapas y la promo (${sum}) supera el aforo (${capacity})`
+      : `La suma de cupos de las etapas (${sum}) supera el aforo (${capacity})`;
   }
   return null;
 }
@@ -408,6 +414,16 @@ export const updateEvent = async (req, res) => {
       await conn.rollback();
       return res.status(403).json({ message: ownError });
     }
+    // Promo seats (migration 015) are not in the form but count toward aforo.
+    const [[{ promoSeats }]] = await conn.query(
+      "SELECT COALESCE(SUM(totalQuantity), 0) AS promoSeats FROM ticket_stages WHERE eventId = ? AND kind = 'promo'",
+      [eventId],
+    );
+    const capacityError = validateEventPayload(b, Number(promoSeats));
+    if (capacityError) {
+      await conn.rollback();
+      return res.status(409).json({ message: capacityError });
+    }
     const isDemo = Number(current.isDemo) === 1;
     // Slug and isPublished are super_admin-only edits. An event_admin's
     // request keeps whatever is already stored for both, exactly like the
@@ -483,8 +499,10 @@ export const updateEvent = async (req, res) => {
     }
 
     // ── Reconcile stages ────────────────────────────────────────────────────────
+    // kind = 'stage' throughout: the promo row is never in the form, so it
+    // must never be shifted, deleted, closed or counted here.
     const [existingStages] = await conn.query(
-      'SELECT id FROM ticket_stages WHERE eventId = ?',
+      "SELECT id FROM ticket_stages WHERE eventId = ? AND kind = 'stage'",
       [eventId],
     );
     const existingIdSet = new Set(existingStages.map((s) => s.id));
@@ -494,7 +512,7 @@ export const updateEvent = async (req, res) => {
     // real values without hitting the (eventId, sortOrder) unique constraint.
     if (existingStages.length > 0) {
       await conn.query(
-        'UPDATE ticket_stages SET sortOrder = sortOrder + 10000 WHERE eventId = ?',
+        "UPDATE ticket_stages SET sortOrder = sortOrder + 10000 WHERE eventId = ? AND kind = 'stage'",
         [eventId],
       );
     }
@@ -566,7 +584,7 @@ export const updateEvent = async (req, res) => {
         // this transaction, so it reflects demotions from earlier iterations.
         // See migration 007.
         const [[{ activeCount }]] = await conn.query(
-          "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active' AND id <> ?",
+          "SELECT COUNT(*) AS activeCount FROM ticket_stages WHERE eventId = ? AND status = 'active' AND kind = 'stage' AND id <> ?",
           [eventId, stageId],
         );
         if (Number(activeCount) === 0) {
@@ -581,7 +599,7 @@ export const updateEvent = async (req, res) => {
         // claims the slot. 'closed', not 'sold_out' — see migration 007.
         if (i === 0) {
           await conn.query(
-            "UPDATE ticket_stages SET status = 'closed' WHERE eventId = ? AND status = 'active'",
+            "UPDATE ticket_stages SET status = 'closed' WHERE eventId = ? AND status = 'active' AND kind = 'stage'",
             [eventId],
           );
         }
