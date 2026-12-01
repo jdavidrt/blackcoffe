@@ -16,7 +16,7 @@ import pool from '../db.js';
 import { sendErrorEmail } from '../utils/emailNotifier.js';
 import { verifyOrganizer } from '../middleware/requireOrganizer.js';
 import { BOGOTA, UTC, toSqlUtc } from '../utils/time.js';
-import { nextOrderId, resolvePreferredArtist } from './purchases.controllers.js';
+import { nextOrderId, resolvePreferredArtist, quantityError } from './purchases.controllers.js';
 import { assertNotDemo, assertOwnsEvent } from '../utils/authz.js';
 
 /**
@@ -430,15 +430,20 @@ export const createWalkInSale = async (req, res) => {
     // createPurchase guard. A closed/sold_out/upcoming stage (e.g. a
     // superseded earlier etapa) must never take a walk-in sale, or the door
     // could keep selling a stage the sale has already moved past. The promo
-    // (kind = 'promo') is online-only: no walk-in sales of it.
+    // (kind = 'promo') is permanently active and sells in whole packs only.
     const [[stage]] = await conn.query(
-      "SELECT id, eventId, price, totalQuantity, soldQuantity, reservedQuantity " +
-        "FROM ticket_stages WHERE id = ? AND status = 'active' AND kind = 'stage' FOR UPDATE",
+      "SELECT id, eventId, price, totalQuantity, soldQuantity, reservedQuantity, kind, packSize, maxPacksPerOrder " +
+        "FROM ticket_stages WHERE id = ? AND status = 'active' FOR UPDATE",
       [stageId],
     );
     if (!stage) {
       await conn.rollback();
       return res.status(409).json({ message: 'La etapa seleccionada no está disponible para venta' });
+    }
+    const qtyError = quantityError(stage, qty);
+    if (qtyError) {
+      await conn.rollback();
+      return res.status(400).json({ message: qtyError });
     }
     const demoError = await assertNotDemo(conn, stage.eventId);
     if (demoError) {
@@ -470,9 +475,10 @@ export const createWalkInSale = async (req, res) => {
     }
 
     await conn.query('UPDATE ticket_stages SET soldQuantity = soldQuantity + ? WHERE id = ?', [qty, stageId]);
-    // Mark sold_out if walk-in filled the last spot.
+    // Mark sold_out if walk-in filled the last spot. Stages only: the promo
+    // stays 'active' and is outside the sold-out cascade.
     const [fillResult] = await conn.query(
-      'UPDATE ticket_stages SET status = ? WHERE id = ? AND status = ? AND soldQuantity + reservedQuantity >= totalQuantity',
+      "UPDATE ticket_stages SET status = ? WHERE id = ? AND status = ? AND kind = 'stage' AND soldQuantity + reservedQuantity >= totalQuantity",
       ['sold_out', stageId, 'active'],
     );
 
