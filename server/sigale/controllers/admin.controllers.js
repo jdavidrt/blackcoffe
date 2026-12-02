@@ -426,14 +426,16 @@ export const createWalkInSale = async (req, res) => {
   try {
     await conn.beginTransaction();
 
-    // Only an `active` stage may be sold from — mirrors the public
-    // createPurchase guard. A closed/sold_out/upcoming stage (e.g. a
-    // superseded earlier etapa) must never take a walk-in sale, or the door
-    // could keep selling a stage the sale has already moved past. The promo
+    // Sellable at the door: the `active` stage, or any stage the organizer
+    // flagged "Vender en taquilla" in /edit (walkInEnabled, migration 016).
+    // A non-active stage only draws its own cupos — its status never changes
+    // (the fill/cascade UPDATE below keys on status = 'active'). The promo
     // (kind = 'promo') is permanently active and sells in whole packs only.
+    // ponytail: door sales can fill an upcoming stage; a later promotion then
+    // activates it already full (online shows agotado) until /edit raises it.
     const [[stage]] = await conn.query(
       "SELECT id, eventId, price, totalQuantity, soldQuantity, reservedQuantity, kind, packSize, maxPacksPerOrder " +
-        "FROM ticket_stages WHERE id = ? AND status = 'active' FOR UPDATE",
+        "FROM ticket_stages WHERE id = ? AND (status = 'active' OR walkInEnabled = 1) FOR UPDATE",
       [stageId],
     );
     if (!stage) {

@@ -47,7 +47,7 @@ const EVENT_LIST_SELECT = `
 
 const STAGE_SELECT = `
   SELECT id, eventId, name, price, totalQuantity, soldQuantity, reservedQuantity,
-         sortOrder, status, kind, packSize, maxPacksPerOrder,
+         sortOrder, status, kind, packSize, maxPacksPerOrder, walkInEnabled,
          CONVERT_TZ(activatesAt, '${UTC}', '${BOGOTA}') AS activatesAt
   FROM ticket_stages
   WHERE eventId = ?
@@ -282,8 +282,8 @@ async function insertStages(conn, eventId, stages) {
     const s = stages[i];
     await conn.query(
       `INSERT INTO ticket_stages
-         (eventId, name, price, totalQuantity, soldQuantity, reservedQuantity, sortOrder, activatesAt, status)
-       VALUES (?, ?, ?, ?, 0, 0, ?, CONVERT_TZ(?, '${BOGOTA}', '${UTC}'), ?)`,
+         (eventId, name, price, totalQuantity, soldQuantity, reservedQuantity, sortOrder, activatesAt, status, walkInEnabled)
+       VALUES (?, ?, ?, ?, 0, 0, ?, CONVERT_TZ(?, '${BOGOTA}', '${UTC}'), ?, ?)`,
       [
         eventId,
         s.name,
@@ -292,6 +292,7 @@ async function insertStages(conn, eventId, stages) {
         s.sortOrder ?? i,
         s.activatesAt || null,
         s.status || 'upcoming',
+        s.walkInEnabled ? 1 : 0,
       ],
     );
   }
@@ -564,7 +565,7 @@ export const updateEvent = async (req, res) => {
         await conn.query(
           `UPDATE ticket_stages SET
              name = ?, price = ?, totalQuantity = ?, sortOrder = ?,
-             activatesAt = CONVERT_TZ(?, '${BOGOTA}', '${UTC}')
+             activatesAt = CONVERT_TZ(?, '${BOGOTA}', '${UTC}'), walkInEnabled = ?
            WHERE id = ? AND eventId = ?`,
           [
             s.name,
@@ -572,6 +573,7 @@ export const updateEvent = async (req, res) => {
             s.totalQuantity,
             s.sortOrder ?? i,
             s.activatesAt || null,
+            s.walkInEnabled ? 1 : 0,
             stageId,
             eventId,
           ],
@@ -605,8 +607,8 @@ export const updateEvent = async (req, res) => {
         }
         await conn.query(
           `INSERT INTO ticket_stages
-             (eventId, name, price, totalQuantity, soldQuantity, reservedQuantity, sortOrder, activatesAt, status)
-           VALUES (?, ?, ?, ?, 0, 0, ?, CONVERT_TZ(?, '${BOGOTA}', '${UTC}'), ?)`,
+             (eventId, name, price, totalQuantity, soldQuantity, reservedQuantity, sortOrder, activatesAt, status, walkInEnabled)
+           VALUES (?, ?, ?, ?, 0, 0, ?, CONVERT_TZ(?, '${BOGOTA}', '${UTC}'), ?, ?)`,
           [
             eventId,
             s.name,
@@ -615,6 +617,7 @@ export const updateEvent = async (req, res) => {
             s.sortOrder ?? i,
             s.activatesAt || null,
             i === 0 ? 'active' : 'upcoming',
+            s.walkInEnabled ? 1 : 0,
           ],
         );
       }
