@@ -274,6 +274,81 @@ function validateEventPayload(body, extraSeats = 0) {
 }
 
 /**
+ * Validate a submitted promo ("combo", ticket_stages.kind = 'promo'). undefined
+ * (untouched) and null (remove) are valid. Counters are in seats and price is
+ * per seat, so totalQuantity must be whole packs. Returns an error or null.
+ */
+function validatePromo(p) {
+  if (p === undefined || p === null) return null;
+  if (typeof p !== 'object') return 'Combo inválido';
+  const name = String(p.name || '').trim();
+  if (!name || name.length > 80) return 'El combo necesita un nombre (máx. 80 caracteres)';
+  const packSize = Number(p.packSize);
+  const maxPacks = Number(p.maxPacksPerOrder);
+  const total = Number(p.totalQuantity);
+  const price = Number(p.price);
+  if (!Number.isInteger(packSize) || packSize < 1 || packSize > 20) return 'Personas por combo debe estar entre 1 y 20';
+  if (!Number.isInteger(maxPacks) || maxPacks < 1 || maxPacks > 20) return 'Máximo de combos por compra debe estar entre 1 y 20';
+  if (!Number.isInteger(total) || total < 0 || total % packSize !== 0) return 'Los cupos del combo deben ser combos completos';
+  if (!Number.isFinite(price) || price < 0) return 'El combo necesita un precio válido';
+  return null;
+}
+
+/** Seats a submitted promo adds to aforo (null/undefined → 0). */
+const promoSeatsOf = (p) => (p ? Number(p.totalQuantity) || 0 : 0);
+
+/**
+ * Create/update/remove the event's single promo row to match the submitted
+ * `promo` (undefined = leave it alone). Mirrors the stage guards: never drop
+ * totalQuantity below sold + reserved, never delete a row tickets reference.
+ * The row stays status 'active' and sortOrder 1000 (outside the stage chain,
+ * migration 015). Returns an error message (→ 409) or null.
+ */
+async function reconcilePromo(conn, eventId, promo) {
+  if (promo === undefined) return null;
+  const [[existing]] = await conn.query(
+    "SELECT id, soldQuantity, reservedQuantity FROM ticket_stages WHERE eventId = ? AND kind = 'promo' LIMIT 1 FOR UPDATE",
+    [eventId],
+  );
+
+  if (promo === null) {
+    if (!existing) return null;
+    const [[{ cnt }]] = await conn.query('SELECT COUNT(*) AS cnt FROM tickets WHERE stageId = ?', [existing.id]);
+    if (Number(cnt) > 0) {
+      return 'El combo ya tiene boletas vendidas o reservadas; no se puede eliminar.';
+    }
+    await conn.query('DELETE FROM ticket_stages WHERE id = ?', [existing.id]);
+    return null;
+  }
+
+  const values = [
+    String(promo.name).trim(),
+    Number(promo.price),
+    Number(promo.totalQuantity),
+    Number(promo.packSize),
+    Number(promo.maxPacksPerOrder),
+  ];
+  if (existing) {
+    const floor = Number(existing.soldQuantity) + Number(existing.reservedQuantity);
+    if (Number(promo.totalQuantity) < floor) {
+      return `El combo tiene ${floor} cupos vendidos/reservados; no se puede bajar a ${promo.totalQuantity}.`;
+    }
+    await conn.query(
+      'UPDATE ticket_stages SET name = ?, price = ?, totalQuantity = ?, packSize = ?, maxPacksPerOrder = ? WHERE id = ?',
+      [...values, existing.id],
+    );
+  } else {
+    await conn.query(
+      `INSERT INTO ticket_stages
+         (eventId, name, price, totalQuantity, packSize, maxPacksPerOrder, soldQuantity, reservedQuantity, sortOrder, status, kind)
+       VALUES (?, ?, ?, ?, ?, ?, 0, 0, 1000, 'active', 'promo')`,
+      [eventId, ...values],
+    );
+  }
+  return null;
+}
+
+/**
  * Insert the event's stages. Explicit columns; eventDate-relative datetimes
  * (activatesAt) are Bogotá wall-clock converted to UTC on write.
  */
@@ -303,7 +378,8 @@ async function insertStages(conn, eventId, stages) {
  * Creates the event + its stages in one transaction (super_admin only).
  */
 export const createEvent = async (req, res) => {
-  const validationError = validateEventPayload(req.body);
+  const validationError = validatePromo(req.body.promo)
+    || validateEventPayload(req.body, promoSeatsOf(req.body.promo));
   if (validationError) {
     return res.status(409).json({ message: validationError });
   }
@@ -351,6 +427,8 @@ export const createEvent = async (req, res) => {
 
     const eventId = result.insertId;
     await insertStages(conn, eventId, b.stages);
+    // A brand-new event has no promo row, so this can't hit a 409 guard.
+    await reconcilePromo(conn, eventId, b.promo || undefined);
 
     // Attribution: the creating account is recorded as assigned to the
     // event it just made. Idempotent no-op if the row already exists.
@@ -390,7 +468,7 @@ export const createEvent = async (req, res) => {
  *       • Tickets exist → leave it (organizer must handle manually).
  */
 export const updateEvent = async (req, res) => {
-  const validationError = validateEventPayload(req.body);
+  const validationError = validatePromo(req.body.promo) || validateEventPayload(req.body);
   if (validationError) {
     return res.status(409).json({ message: validationError });
   }
@@ -415,12 +493,17 @@ export const updateEvent = async (req, res) => {
       await conn.rollback();
       return res.status(403).json({ message: ownError });
     }
-    // Promo seats (migration 015) are not in the form but count toward aforo.
-    const [[{ promoSeats }]] = await conn.query(
-      "SELECT COALESCE(SUM(totalQuantity), 0) AS promoSeats FROM ticket_stages WHERE eventId = ? AND kind = 'promo'",
-      [eventId],
-    );
-    const capacityError = validateEventPayload(b, Number(promoSeats));
+    // Promo seats (migration 015) count toward aforo: the submitted promo when
+    // the body carries one (or null = removed), else whatever is stored.
+    let promoSeats = promoSeatsOf(b.promo);
+    if (b.promo === undefined) {
+      const [[row]] = await conn.query(
+        "SELECT COALESCE(SUM(totalQuantity), 0) AS promoSeats FROM ticket_stages WHERE eventId = ? AND kind = 'promo'",
+        [eventId],
+      );
+      promoSeats = Number(row.promoSeats);
+    }
+    const capacityError = validateEventPayload(b, promoSeats);
     if (capacityError) {
       await conn.rollback();
       return res.status(409).json({ message: capacityError });
@@ -621,6 +704,12 @@ export const updateEvent = async (req, res) => {
           ],
         );
       }
+    }
+
+    const promoError = await reconcilePromo(conn, eventId, b.promo);
+    if (promoError) {
+      await conn.rollback();
+      return res.status(409).json({ message: promoError });
     }
 
     await conn.commit();
